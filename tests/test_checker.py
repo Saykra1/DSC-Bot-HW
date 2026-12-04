@@ -175,3 +175,102 @@ async def test_llm_falls_back_to_next_model():
     fake.behaviour["ok:free"] = "404"
     with pytest.raises(LLMError, match="Ни одна модель"):
         await llm.complete_json("s", "u")
+
+
+# ---------- текстовые задания («ответь своими словами») ----------
+
+def _nb(cells: list[tuple[str, str]]) -> bytes:
+    return json.dumps({"cells": [
+        {"cell_type": t, "metadata": {}, "source": src.splitlines(keepends=True),
+         **({"outputs": [], "execution_count": None} if t == "code" else {})}
+        for t, src in cells
+    ], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}, ensure_ascii=False).encode()
+
+
+TEXT_TASK = (
+    "# Пишите ваш код в отмеченных местах ниже.\n"
+    "# TODO: своими словами ответь на вопросы выше\n"
+    "# Твой вывод:"
+)
+TEXT_REF = (
+    "# Пример ответа:\n"
+    "# Когда lambda увеличивается, коэффициенты модели по модулю обычно уменьшаются:\n"
+    "# регуляризация сильнее ограничивает большие веса.\n"
+    "# Если lambda слишком велика, модель становится слишком простой и может\n"
+    "# недообучаться: она хуже улавливает закономерности в данных.\n"
+    "# Поэтому силу регуляризации подбирают по качеству на отложенных данных."
+)
+
+
+def _text_assignment(task_src: str = TEXT_TASK, ref_src: str = TEXT_REF):
+    head = [("markdown", "# Регуляризация\nКак меняются коэффициенты при росте lambda? Что будет при очень большой lambda?"),
+            ("code", "import numpy as np")]
+    tail = [("markdown", "## Конец")]
+    template = _nb(head + [("code", task_src)] + tail)
+    reference = _nb(head + [("code", ref_src)] + tail)
+    return head, tail, template, reference
+
+
+def test_text_task_reference_is_not_reported_missing():
+    _, _, template, reference = _text_assignment()
+    prep = prepare_assignment(template, reference)
+    assert prep.warnings == []
+    assert 1 in prep.text_answers and "lambda" in prep.text_answers[1]
+
+
+async def test_text_answer_in_comments_is_graded_not_zero():
+    head, tail, template, reference = _text_assignment()
+    prep = prepare_assignment(template, reference)
+    student = _nb(head + [("code",
+        "# Пишите ваш код в отмеченных местах ниже.\n"
+        "# TODO: своими словами ответь на вопросы выше\n"
+        "# Твой вывод: большая лямбда и сильная регуляризация будет мешать учитывать признаки")] + tail)
+    llm = FakeLLM({"tasks": [{"number": 1, "attempted": True, "issues": [], "feedback": "Верно"}], "summary": "ok"})
+    res = await check_submission(prep, student, llm)
+    assert len(llm.calls) == 1
+    assert "Текстовое задание" in llm.calls[0][1]
+    assert res.tasks[0].score == 10 and res.tasks[0].verdict == "correct"
+
+
+async def test_text_answer_without_hash_has_no_syntax_penalty():
+    head, tail, template, reference = _text_assignment()
+    prep = prepare_assignment(template, reference)
+    student = _nb(head + [("code", TEXT_TASK + "\nбольшая лямбда уменьшает веса, модель недообучается")] + tail)
+    llm = FakeLLM({"tasks": [{"number": 1, "issues": [], "feedback": "ok"}], "summary": ""})
+    res = await check_submission(prep, student, llm)
+    assert res.tasks[0].score == 10
+    assert "синтаксическая" not in llm.calls[0][1].lower()
+
+
+async def test_text_answer_in_added_markdown_cell():
+    head, tail, template, reference = _text_assignment()
+    prep = prepare_assignment(template, reference)
+    student = _nb(head + [("code", TEXT_TASK), ("markdown", "Веса уменьшаются, при огромной lambda модель недообучается.")] + tail)
+    llm = FakeLLM({"tasks": [{"number": 1, "issues": [], "feedback": "ok"}], "summary": ""})
+    res = await check_submission(prep, student, llm)
+    assert "<student_notes>" in llm.calls[0][1]
+    assert res.tasks[0].score == 10
+
+
+async def test_untouched_text_task_is_not_done_and_answers_cached_separately():
+    head, tail, template, reference = _text_assignment()
+    prep = prepare_assignment(template, reference)
+
+    class Cache:
+        def __init__(self):
+            self.d = {}
+
+        async def get(self, n, k):
+            return self.d.get((n, k))
+
+        async def put(self, n, k, v):
+            self.d[(n, k)] = v
+
+    cache = Cache()
+    res = await check_submission(prep, _nb(head + [("code", TEXT_TASK)] + tail), None, cache=cache)
+    assert res.tasks[0].verdict == "not_done"
+    llm = FakeLLM()
+    await check_submission(prep, _nb(head + [("code", TEXT_TASK + "\n# ответ один")] + tail), llm, cache=cache)
+    await check_submission(prep, _nb(head + [("code", TEXT_TASK + "\n# ответ два")] + tail), llm, cache=cache)
+    await check_submission(prep, _nb(head + [("code", TEXT_TASK + "\n#  Ответ   один")] + tail), llm, cache=cache)
+    assert len(llm.calls) == 2  # разные ответы — разные оценки, одинаковый — из кэша

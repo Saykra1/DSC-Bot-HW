@@ -890,7 +890,8 @@ class HomeworkService:
         matches = match_tasks(prepared.template, cells, prepared.tasks)
         return {
             "tasks": [
-                {"number": m.task.number, "title": m.task.title, "code": m.code,
+                {"number": m.task.number, "title": m.task.title,
+                 "code": m.code + (f"\n\n# --- Текст участника (markdown) ---\n{m.notes}" if m.notes else ""),
                  "reference": prepared.reference_code.get(m.task.number, "") if include_reference else None}
                 for m in matches
             ],
