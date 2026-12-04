@@ -48,6 +48,7 @@ class TaskMatch:
     code: str
     cells: list[int] = field(default_factory=list)
     ambiguous: bool = False  # несколько заданий подряд без якорей между ними
+    notes: str = ""  # markdown-ячейки, которые участник добавил рядом с заданием (текстовый ответ)
 
 
 def load_notebook(raw: bytes | str) -> list[Cell]:
@@ -84,6 +85,18 @@ def strip_noise(src: str) -> str:
         if not s or s.startswith("#") or _PLACEHOLDER_LINE.match(ln):
             continue
         out.append(ln.rstrip())
+    return "\n".join(out)
+
+
+def added_comments(code: str, template_code: str) -> str:
+    """Строки-комментарии, которых нет в шаблоне. В текстовых заданиях («ответь своими словами»)
+    ответ пишут именно комментарием, а strip_noise его выбрасывает."""
+    template_lines = {ln.strip() for ln in template_code.replace("\r\n", "\n").split("\n")}
+    out = []
+    for ln in code.replace("\r\n", "\n").split("\n"):
+        s = ln.strip()
+        if s.startswith("#") and s.lstrip("#").strip() and s not in template_lines:
+            out.append(s)
     return "\n".join(out)
 
 
@@ -172,16 +185,17 @@ def match_tasks(template: list[Cell], other: list[Cell], tasks: list[Task]) -> l
     results: list[TaskMatch] = []
     for (lo, hi), group in groups.items():
         region = [c for c in other[lo:hi] if c.cell_type == "code" and c.source.strip()]
+        notes = "\n\n".join(c.source.strip() for c in other[lo:hi] if c.cell_type == "markdown" and c.source.strip())
         if len(group) == 1:
             t = group[0]
-            results.append(TaskMatch(t, "\n\n".join(c.source for c in region), [c.index for c in region]))
+            results.append(TaskMatch(t, "\n\n".join(c.source for c in region), [c.index for c in region], notes=notes))
         elif len(region) == len(group):
             for t, c in zip(group, region):
-                results.append(TaskMatch(t, c.source, [c.index]))
+                results.append(TaskMatch(t, c.source, [c.index], notes=notes))
         else:
             code = "\n\n".join(c.source for c in region)
             for t in group:
-                results.append(TaskMatch(t, code, [c.index for c in region], ambiguous=True))
+                results.append(TaskMatch(t, code, [c.index for c in region], ambiguous=True, notes=notes))
     results.sort(key=lambda m: m.task.number)
     return results
 
